@@ -1,0 +1,44 @@
+{
+  "name": "dsh-429-continue",
+  "version": "1.0.0",
+  "description": "Sends \"continue\" to a DSH session 60 seconds after an HTTP 429 rate-limit error.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "deepseek",
+    "deepseek-runtime",
+    "dsh",
+    "dsh-plugin",
+    "rate-limit",
+    "429"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kuczucito/dsh-429-continue.git"
+  },
+  "homepage": "https://github.com/kuczucito/dsh-429-continue#readme",
+  "bugs": {
+    "url": "https://github.com/kuczucito/dsh-429-continue/issues"
+  },
+  "engines": {
+    "dsh": ">=0.4.0-rc.2 <0.5.0",
+    "node": ">=20"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

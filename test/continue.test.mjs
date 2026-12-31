@@ -1,0 +1,374 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+
+import {
+  CONTINUE_TEXT,
+  DELAY_MS,
+  MESSAGE_SOURCE_KIND,
+  apply,
+  inject,
+  installRateLimitContinue,
+  isRateLimitError,
+  makeContinueMessage,
+  name,
+} from '../index.js';
+
+function createClock() {
+  let now = 0;
+  let sequence = 0;
+  const tasks = new Map();
+
+  return {
+    now: () => now,
+    setTimeout(fn, ms) {
+      const id = ++sequence;
+      tasks.set(id, { fn, at: now + ms });
+      return id;
+    },
+    clearTimeout(id) {
+      tasks.delete(id);
+    },
+    tick(ms) {
+      const target = now + ms;
+      for (;;) {
+        let next = null;
+        for (const [id, task] of tasks) {
+          if (task.at > target) continue;
+          if (!next || task.at < next.task.at || (task.at === next.task.at && id < next.id)) {
+            next = { id, task };
+          }
+        }
+        if (!next) break;
+        tasks.delete(next.id);
+        now = next.task.at;
+        next.task.fn();
+      }
+      now = target;
+    },
+    size: () => tasks.size,
+  };
+}
+
+function createFixture({ status = 'idle', origin, inboxCount = 0 } = {}) {
+  const clock = createClock();
+  const sent = [];
+  const events = [];
+  const listeners = new Map();
+  const agent = {
+    id: 'session-1',
+    status,
+    inbox: { hasPending: () => inboxCount > 0 },
+    session: {
+      header: { origin },
+      snapshotEvents: () => events,
+    },
+    followup(message) {
+      sent.push(message);
+    },
+  };
+  const agents = new Map([[agent.id, agent]]);
+  const ctx = {
+    agents: { get: (id) => agents.get(id) },
+    on(event, handler) {
+      listeners.set(event, handler);
+      return () => {
+        if (listeners.get(event) === handler) listeners.delete(event);
+      };
+    },
+    effect(fn) {
+      this.cleanups.push(fn());
+    },
+    cleanups: [],
+  };
+  const runtime = installRateLimitContinue(ctx, {
+    delayMs: DELAY_MS,
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+  });
+
+  return {
+    agent,
+    agents,
+    clock,
+    ctx,
+    events,
+    listeners,
+    runtime,
+    sent,
+    emit(event, payload) {
+      listeners.get(event)?.(payload);
+    },
+  };
+}
+
+function emit429(fixture, error = { status: 429, message: '429 rate limit exceeded' }) {
+  fixture.emit('agent/error', { agent: fixture.agent, turn: 1, step: 1, error });
+}
+
+test('plugin exports the DSH host-plugin contract and 60-second default', () => {
+  assert.equal(name, 'dsh-429-continue');
+  assert.deepEqual(inject, ['agents']);
+  assert.equal(typeof apply, 'function');
+  assert.equal(DELAY_MS, 60_000);
+  assert.equal(CONTINUE_TEXT, 'continue');
+});
+
+test('recognises common HTTP 429 and rate-limit error shapes', () => {
+  const positives = [
+    { status: 429 },
+    { statusCode: '429' },
+    { code: 'RATE_LIMIT' },
+    { code: 'rate_limit_exceeded' },
+    { code: 'HTTP_429' },
+    { message: '429 rate limit exceeded' },
+    { message: 'Too Many Requests' },
+    { cause: { failure: { status: 429, message: 'slow down' } } },
+    { response: { data: { error: { code: 'RATE_LIMIT', message: 'retry later' } } } },
+    'HTTP 429: Too Many Requests',
+    429,
+  ];
+  for (const error of positives) {
+    assert.equal(isRateLimitError(error), true, `expected match: ${JSON.stringify(error)}`);
+  }
+
+  const negatives = [
+    null,
+    undefined,
+    { status: 500, message: 'internal server error' },
+    { status: 400, message: 'invalid request' },
+    { code: 'AUTH', message: 'invalid credential' },
+    { cause: { status: 503, message: 'service unavailable' } },
+    new Error('socket hang up'),
+    503,
+  ];
+  for (const error of negatives) {
+    assert.equal(isRateLimitError(error), false, `expected no match: ${String(error?.message || JSON.stringify(error))}`);
+  }
+});
+
+test('sends exactly "continue" after 60 seconds and only once', () => {
+  const fixture = createFixture();
+  emit429(fixture);
+
+  assert.equal(fixture.runtime.pendingCount(), 1);
+  fixture.clock.tick(59_999);
+  assert.equal(fixture.sent.length, 0);
+
+  fixture.clock.tick(1);
+  assert.equal(fixture.runtime.pendingCount(), 0);
+  assert.equal(fixture.sent.length, 1);
+  assert.equal(fixture.sent[0].role, 'user');
+  assert.deepEqual(fixture.sent[0].content, [{ type: 'text', text: 'continue' }]);
+  assert.equal(fixture.sent[0].source.kind, MESSAGE_SOURCE_KIND);
+  assert.match(fixture.sent[0].id, /^dsh-429-continue-/);
+
+  fixture.clock.tick(120_000);
+  assert.equal(fixture.sent.length, 1);
+  fixture.runtime.dispose();
+});
+
+test('duplicate 429s restart the 60-second wait and still send only one prompt', () => {
+  const fixture = createFixture();
+  emit429(fixture);
+  fixture.clock.tick(59_999);
+  emit429(fixture, { code: 'RATE_LIMIT', message: 'still limited' });
+
+  fixture.clock.tick(59_999);
+  assert.equal(fixture.sent.length, 0);
+  fixture.clock.tick(1);
+  assert.equal(fixture.sent.length, 1);
+  fixture.runtime.dispose();
+});
+
+test('ignores non-429 errors and cancels a pending 429 timer on a later non-429 error', () => {
+  const fixture = createFixture();
+  fixture.emit('agent/error', {
+    agent: fixture.agent,
+    turn: 1,
+    step: 1,
+    error: { status: 500, message: 'internal server error' },
+  });
+  fixture.clock.tick(60_000);
+  assert.equal(fixture.sent.length, 0);
+
+  emit429(fixture);
+  fixture.clock.tick(1_000);
+  fixture.emit('agent/error', {
+    agent: fixture.agent,
+    turn: 2,
+    step: 1,
+    error: { status: 503, message: 'service unavailable' },
+  });
+  fixture.clock.tick(60_000);
+  assert.equal(fixture.sent.length, 0);
+  assert.equal(fixture.runtime.pendingCount(), 0);
+  fixture.runtime.dispose();
+});
+
+test('does not send when a real user message arrived after the 429', () => {
+  const fixture = createFixture();
+  emit429(fixture);
+  fixture.events.push({
+    type: 'user/message',
+    time: fixture.clock.now() + 10,
+    data: { source: { kind: 'user' } },
+  });
+  fixture.clock.tick(60_000);
+  assert.equal(fixture.sent.length, 0);
+  fixture.runtime.dispose();
+});
+
+test('an earlier automatic continue message does not block the next 429 recovery', () => {
+  const fixture = createFixture();
+  emit429(fixture);
+  fixture.events.push({
+    type: 'user/message',
+    time: fixture.clock.now() + 10,
+    data: { source: { kind: MESSAGE_SOURCE_KIND } },
+  });
+  fixture.clock.tick(60_000);
+  assert.equal(fixture.sent.length, 1);
+  fixture.runtime.dispose();
+});
+
+test('does not send after an assistant reply or a completed turn since the error', () => {
+  const assistantFixture = createFixture();
+  emit429(assistantFixture);
+  assistantFixture.events.push({
+    type: 'assistant/message',
+    time: assistantFixture.clock.now() + 20,
+    data: {},
+  });
+  assistantFixture.clock.tick(60_000);
+  assert.equal(assistantFixture.sent.length, 0);
+  assistantFixture.runtime.dispose();
+
+  const completedFixture = createFixture();
+  emit429(completedFixture);
+  completedFixture.events.push({
+    type: 'turn/end',
+    time: completedFixture.clock.now() + 20,
+    data: { reason: { kind: 'completed' } },
+  });
+  completedFixture.clock.tick(60_000);
+  assert.equal(completedFixture.sent.length, 0);
+  completedFixture.runtime.dispose();
+});
+
+test('the failed turn own error end does not block delivery', () => {
+  const fixture = createFixture();
+  emit429(fixture);
+  fixture.events.push({
+    type: 'turn/end',
+    time: fixture.clock.now() + 1,
+    data: { reason: { kind: 'error', error: { status: 429 } } },
+  });
+  fixture.clock.tick(60_000);
+  assert.equal(fixture.sent.length, 1);
+  fixture.runtime.dispose();
+});
+
+test('skips delivery while running, while the inbox is busy, or after the agent is gone', () => {
+  const running = createFixture();
+  emit429(running);
+  running.agent.status = 'running';
+  running.clock.tick(60_000);
+  assert.equal(running.sent.length, 0);
+  running.runtime.dispose();
+
+  const busy = createFixture({ inboxCount: 1 });
+  emit429(busy);
+  busy.clock.tick(60_000);
+  assert.equal(busy.sent.length, 0);
+  busy.runtime.dispose();
+
+  const gone = createFixture();
+  emit429(gone);
+  gone.agents.delete(gone.agent.id);
+  gone.clock.tick(60_000);
+  assert.equal(gone.sent.length, 0);
+  gone.runtime.dispose();
+});
+
+test('does not schedule for subagent or side sessions', () => {
+  for (const origin of ['subagent', 'side']) {
+    const fixture = createFixture({ origin });
+    emit429(fixture);
+    assert.equal(fixture.runtime.pendingCount(), 0);
+    fixture.clock.tick(60_000);
+    assert.equal(fixture.sent.length, 0);
+    fixture.runtime.dispose();
+  }
+});
+
+test('agent disposal and plugin disposal both cancel pending timers', () => {
+  const disposedAgent = createFixture();
+  emit429(disposedAgent);
+  disposedAgent.emit('agent/disposed', { agent: disposedAgent.agent });
+  assert.equal(disposedAgent.runtime.pendingCount(), 0);
+  disposedAgent.clock.tick(60_000);
+  assert.equal(disposedAgent.sent.length, 0);
+  disposedAgent.runtime.dispose();
+
+  const disposedPlugin = createFixture();
+  emit429(disposedPlugin);
+  disposedPlugin.runtime.dispose();
+  assert.equal(disposedPlugin.clock.size(), 0);
+  disposedPlugin.clock.tick(60_000);
+  assert.equal(disposedPlugin.sent.length, 0);
+  assert.equal(disposedPlugin.listeners.size, 0);
+});
+
+test('apply registers the runtime and tears it down through ctx.effect', () => {
+  const sent = [];
+  const listeners = new Map();
+  const agent = {
+    id: 'session-apply',
+    status: 'idle',
+    inbox: { hasPending: () => false },
+    session: { header: {}, snapshotEvents: () => [] },
+    followup: (message) => sent.push(message),
+  };
+  const ctx = {
+    agents: { get: (id) => (id === agent.id ? agent : undefined) },
+    on(event, handler) {
+      listeners.set(event, handler);
+      return () => listeners.delete(event);
+    },
+    effect(fn) {
+      this.cleanups.push(fn());
+    },
+    cleanups: [],
+  };
+
+  apply(ctx);
+  assert.equal(typeof listeners.get('agent/error'), 'function');
+  assert.equal(ctx.cleanups.length, 1);
+  ctx.cleanups[0]();
+  assert.equal(listeners.size, 0);
+});
+
+test('message helper always emits the literal prompt "continue"', () => {
+  const message = makeContinueMessage();
+  assert.equal(message.content.length, 1);
+  assert.equal(message.content[0].type, 'text');
+  assert.equal(message.content[0].text, 'continue');
+  assert.equal(message.role, 'user');
+});
+
+test('bundle manifest declares the patch and the patch inserts the plugin', async () => {
+  const packageJson = JSON.parse(
+    await readFile(new URL('../package.json', import.meta.url), 'utf8'),
+  );
+  const patch = await readFile(new URL('../cordis.patch.yml', import.meta.url), 'utf8');
+
+  assert.equal(packageJson.name, 'dsh-429-continue');
+  assert.equal(packageJson.type, 'module');
+  assert.equal(packageJson.main, './index.js');
+  assert.equal(packageJson.dsh.bundle.patch, './cordis.patch.yml');
+  assert.match(patch, /- insert:/);
+  assert.match(patch, /id: dsh-429-continue/);
+  assert.match(patch, /name: dsh-429-continue/);
+});
