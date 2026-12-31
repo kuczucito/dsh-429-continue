@@ -1,5 +1,7 @@
 # dsh-429-continue
 
+**English** | [Polski](readme_pl.md) | [Español](readme_es.md)
+
 A small host-only plugin for [DeepSeekRuntime (DSH)](https://github.com/deepseek-ai). When a session receives an HTTP 429 / rate-limit error, it waits **60 seconds** and then sends this prompt into that same session:
 
 ```text
@@ -13,7 +15,21 @@ continue
 
 ## Install from GitHub
 
-### Option A — install the bundle directly from GitHub (recommended)
+### Option A — install from the DeepSeekRuntime GUI (recommended)
+
+1. Open DeepSeekRuntime and go to **Plugins** in the sidebar.
+2. Click **Add plugin**. The adjacent menu also offers **Install a third-party plugin**.
+3. In **Package name or address**, enter:
+
+   ```text
+   https://github.com/kuczucito/dsh-429-continue.git
+   ```
+
+4. Click **Install**, confirm in the **Install plugin** dialog, then click **Install** again.
+5. If **Enable now** appears, click it.
+6. Confirm that `dsh-429-continue` is listed and its component shows **Running**.
+
+### Option B — install the bundle directly through the plugin manager
 
 Install this repository through DSH's plugin manager:
 
@@ -29,7 +45,7 @@ plugin_manager install_bundle github:kuczucito/dsh-429-continue
 
 The plugin manager installs the package into the active profile, applies its bundle patch, and activates the row `dsh-429-continue`.
 
-### Option B — clone locally, then install the checkout
+### Option C — clone locally, then install the checkout
 
 ```powershell
 git clone https://github.com/kuczucito/dsh-429-continue.git
@@ -43,7 +59,9 @@ plugin_manager install_bundle C:\path\to\dsh-429-continue
 
 ### Confirm it is active
 
-List plugins and look for:
+In the GUI, the `dsh-429-continue` bundle should be listed on the **Plugins** page and its component should show **Running**.
+
+Through the plugin manager, list plugins and look for:
 
 ```text
 include:dsh-429-continue  moduleName=dsh-429-continue  enabled=true  fiberPhase=active
@@ -52,6 +70,10 @@ include:dsh-429-continue  moduleName=dsh-429-continue  enabled=true  fiberPhase=
 Once active, no further configuration is needed.
 
 ### Uninstall
+
+In the GUI, open **Plugins**, select `dsh-429-continue`, click **Uninstall**, and confirm.
+
+Through the plugin manager:
 
 ```text
 plugin_manager remove_bundle dsh-429-continue
@@ -72,6 +94,8 @@ plugin_manager remove_bundle dsh-429-continue
 - `index.js` — plugin implementation and exported helpers.
 - `cordis.patch.yml` — bundle patch that inserts the plugin row.
 - `test/continue.test.mjs` — unit tests with a deterministic clock.
+- `readme_pl.md` — Polish documentation.
+- `readme_es.md` — Spanish documentation.
 
 ## Development and tests
 
