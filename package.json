@@ -1,6 +1,6 @@
 {
   "name": "dsh-429-continue",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Sends \"continue\" to a DSH session 60 seconds after an HTTP 429 rate-limit error.",
   "type": "module",
   "main": "./index.js",

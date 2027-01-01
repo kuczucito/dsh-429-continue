@@ -55,6 +55,7 @@ function createFixture({ status = 'idle', origin, inboxCount = 0 } = {}) {
   const sent = [];
   const events = [];
   const listeners = new Map();
+  const services = new Map();
   const agent = {
     id: 'session-1',
     status,
@@ -70,6 +71,9 @@ function createFixture({ status = 'idle', origin, inboxCount = 0 } = {}) {
   const agents = new Map([[agent.id, agent]]);
   const ctx = {
     agents: { get: (id) => agents.get(id) },
+    get(name) {
+      return services.get(name);
+    },
     on(event, handler) {
       listeners.set(event, handler);
       return () => {
@@ -96,12 +100,15 @@ function createFixture({ status = 'idle', origin, inboxCount = 0 } = {}) {
     events,
     listeners,
     runtime,
+    services,
     sent,
     emit(event, payload) {
       listeners.get(event)?.(payload);
     },
   };
 }
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
 
 function emit429(fixture, error = { status: 429, message: '429 rate limit exceeded' }) {
   fixture.emit('agent/error', { agent: fixture.agent, turn: 1, step: 1, error });
@@ -303,15 +310,37 @@ test('does not schedule for subagent or side sessions', () => {
   }
 });
 
-test('agent disposal and plugin disposal both cancel pending timers', () => {
+test('agent disposal keeps the pending timer and resumes the session at delivery', async () => {
   const disposedAgent = createFixture();
+  const resumedSent = [];
+  const resumed = {
+    ...disposedAgent.agent,
+    followup(message) {
+      resumedSent.push(message);
+    },
+  };
+  let resumeCalls = 0;
+  disposedAgent.services.set('sessionController', {
+    async resolveAgent(id) {
+      resumeCalls += 1;
+      assert.equal(id, disposedAgent.agent.id);
+      return { agent: resumed };
+    },
+  });
+
   emit429(disposedAgent);
   disposedAgent.emit('agent/disposed', { agent: disposedAgent.agent });
-  assert.equal(disposedAgent.runtime.pendingCount(), 0);
+  assert.equal(disposedAgent.runtime.pendingCount(), 1);
+  disposedAgent.agents.delete(disposedAgent.agent.id);
   disposedAgent.clock.tick(60_000);
-  assert.equal(disposedAgent.sent.length, 0);
+  await flush();
+  assert.equal(resumeCalls, 1);
+  assert.equal(resumedSent.length, 1);
+  assert.equal(resumedSent[0].content[0].text, 'continue');
   disposedAgent.runtime.dispose();
+});
 
+test('plugin disposal cancels pending timers and removes listeners', () => {
   const disposedPlugin = createFixture();
   emit429(disposedPlugin);
   disposedPlugin.runtime.dispose();
@@ -319,6 +348,87 @@ test('agent disposal and plugin disposal both cancel pending timers', () => {
   disposedPlugin.clock.tick(60_000);
   assert.equal(disposedPlugin.sent.length, 0);
   assert.equal(disposedPlugin.listeners.size, 0);
+});
+
+test('does not resume archived sessions', async () => {
+  const fixture = createFixture();
+  let resumeCalls = 0;
+  fixture.services.set('sessionController', {
+    async resolveAgent() {
+      resumeCalls += 1;
+      return { agent: fixture.agent };
+    },
+  });
+  fixture.services.set('workspaceRegistry', { archivedSessionIds: [fixture.agent.id] });
+
+  emit429(fixture);
+  fixture.agents.delete(fixture.agent.id);
+  fixture.clock.tick(60_000);
+  await flush();
+  assert.equal(resumeCalls, 0);
+  assert.equal(fixture.sent.length, 0);
+  fixture.runtime.dispose();
+});
+
+test('a resume failure does not throw or send', async () => {
+  const fixture = createFixture();
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  fixture.services.set('sessionController', {
+    async resolveAgent() {
+      return { error: { code: 'session/writer-held', message: 'Session is held by another writer' } };
+    },
+  });
+
+  emit429(fixture);
+  fixture.agents.delete(fixture.agent.id);
+  try {
+    fixture.clock.tick(60_000);
+    await flush();
+    assert.equal(fixture.sent.length, 0);
+    assert.equal(fixture.runtime.pendingCount(), 0);
+    assert.match(warnings.join('\n'), /could not resume session/);
+  } finally {
+    console.warn = originalWarn;
+    fixture.runtime.dispose();
+  }
+});
+
+test('a newer 429 invalidates an in-flight resume for the older timer', async () => {
+  const fixture = createFixture();
+  const resumedSent = [];
+  const resumed = {
+    ...fixture.agent,
+    followup(message) {
+      resumedSent.push(message);
+    },
+  };
+  let resolveDeferred;
+  const deferred = new Promise((resolve) => {
+    resolveDeferred = resolve;
+  });
+  let resumeCalls = 0;
+  fixture.services.set('sessionController', {
+    resolveAgent() {
+      resumeCalls += 1;
+      return resumeCalls === 1 ? deferred : Promise.resolve({ agent: resumed });
+    },
+  });
+
+  emit429(fixture);
+  fixture.agents.delete(fixture.agent.id);
+  fixture.clock.tick(60_000);
+  emit429(fixture);
+  resolveDeferred({ agent: resumed });
+  await flush();
+  assert.equal(resumedSent.length, 0);
+
+  fixture.clock.tick(60_000);
+  await flush();
+  assert.equal(resumeCalls, 2);
+  assert.equal(resumedSent.length, 1);
+  fixture.runtime.dispose();
 });
 
 test('apply registers the runtime and tears it down through ctx.effect', () => {

@@ -84,7 +84,8 @@ plugin_manager remove_bundle dsh-429-continue
 - Listens for `agent/error` and matches HTTP 429, rate-limit codes, and common rate-limit messages, including nested causes.
 - Keeps one pending timer per session. Duplicate 429s restart the 60-second wait from the latest error, so only one `continue` is sent.
 - A later non-429 error cancels the pending timer.
-- At delivery time it skips the prompt if the agent is gone, is a subagent/side session, is running, already has queued inbox work, or has received new user/assistant activity since the error.
+- If the session is no longer live, it resumes it through DSH's session controller before delivering, so switching to another session does not lose the pending prompt.
+- It skips the prompt if the session is archived, is a subagent/side session, is running, already has queued inbox work, or has received new user/assistant activity since the error.
 - The generated message is tagged with source kind `dsh-429-continue`, so it is distinguishable from a human prompt.
 - If the automatic `continue` itself hits 429, another 60-second wait starts. There is no fixed attempt limit.
 - Pending timers live in the DSH host process; a host restart clears them.
@@ -109,7 +110,7 @@ Or run the test file directly without the test-runner subprocess:
 node .\test\continue.test.mjs
 ```
 
-The tests cover 429 detection, the 60-second delay, timer coalescing, stale-timer suppression, subagent filtering, and disposal.
+The tests cover 429 detection, the 60-second delay, timer coalescing, stale-timer suppression, cold-session resume, archived-session filtering, subagent filtering, and disposal.
 
 ## License
 

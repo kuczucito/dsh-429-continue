@@ -84,7 +84,8 @@ plugin_manager remove_bundle dsh-429-continue
 - Escucha `agent/error` y reconoce HTTP 429, códigos de límite de velocidad y mensajes habituales de rate limit, incluidas causas anidadas.
 - Mantiene un solo temporizador pendiente por sesión. Los 429 duplicados reinician la espera de 60 segundos desde el error más reciente, por lo que solo se envía un `continue`.
 - Un error posterior que no sea 429 cancela el temporizador pendiente.
-- Al enviar, omite el prompt si el agente ya no existe, es una sesión de subagente o lateral, está en ejecución, ya tiene trabajo pendiente en la bandeja de entrada o ha habido actividad nueva del usuario o del asistente desde el error.
+- Si la sesión ya no está activa, la reanuda mediante el controlador de sesiones de DSH antes de entregar el prompt, de modo que cambiar a otra sesión no pierde el mensaje pendiente.
+- Omite el prompt si la sesión está archivada, es una sesión de subagente o lateral, está en ejecución, ya tiene trabajo pendiente en la bandeja de entrada o ha habido actividad nueva del usuario o del asistente desde el error.
 - El mensaje generado lleva la fuente `dsh-429-continue`, por lo que se distingue de un prompt humano.
 - Si el `continue` automático recibe a su vez un 429, comienza otra espera de 60 segundos. No hay un límite fijo de intentos.
 - Los temporizadores pendientes viven en el proceso host de DSH; reiniciar el host los borra.
@@ -109,7 +110,7 @@ O ejecuta el archivo de pruebas directamente, sin el subproceso del runner:
 node .\test\continue.test.mjs
 ```
 
-Las pruebas cubren la detección de 429, el retraso de 60 segundos, la combinación de temporizadores, la supresión de temporizadores obsoletos, el filtrado de subagentes y la liberación de recursos.
+Las pruebas cubren la detección de 429, el retraso de 60 segundos, la combinación de temporizadores, la supresión de temporizadores obsoletos, la reanudación de sesiones inactivas, el filtrado de sesiones archivadas y subagentes, y la liberación de recursos.
 
 ## Licencia
 

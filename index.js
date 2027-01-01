@@ -140,6 +140,33 @@ function inboxBusy(agent) {
   return false;
 }
 
+function isArchived(ctx, sessionId) {
+  const registry = typeof ctx?.get === 'function' ? ctx.get('workspaceRegistry') : ctx?.workspaceRegistry;
+  const archived = registry?.archivedSessionIds;
+  if (Array.isArray(archived)) return archived.includes(sessionId);
+  if (archived && typeof archived.has === 'function') return archived.has(sessionId);
+  return false;
+}
+
+/**
+ * Resolve the live Agent, or resume an idle/cold Session through the same
+ * controller the Web API uses. A Session that is merely not open in the UI is
+ * still a valid destination for the delayed "continue".
+ */
+async function resumeAgentForDelivery(ctx, sessionId) {
+  const controller = typeof ctx?.get === 'function' ? ctx.get('sessionController') : ctx?.sessionController;
+  if (!controller || typeof controller.resolveAgent !== 'function') return {};
+
+  try {
+    const resolved = await controller.resolveAgent(sessionId);
+    if (resolved?.agent) return { agent: resolved.agent };
+    if (resolved?.error) return { error: resolved.error };
+  } catch (error) {
+    return { error };
+  }
+  return {};
+}
+
 /**
  * Has anything happened after the 429 that makes "continue" stale?
  * The failed turn's own `turn/end` is an error and is deliberately ignored.
@@ -204,9 +231,11 @@ export function installRateLimitContinue(ctx, options = {}) {
   const clearTimer = typeof options.clearTimeout === 'function' ? options.clearTimeout : clearTimeout;
 
   const pending = new Map();
+  const generations = new Map();
   let disposed = false;
 
   function cancel(sessionId) {
+    generations.delete(sessionId);
     const entry = pending.get(sessionId);
     if (!entry) return;
     pending.delete(sessionId);
@@ -217,22 +246,47 @@ export function installRateLimitContinue(ctx, options = {}) {
     }
   }
 
-  function deliver(sessionId, entry) {
-    if (disposed) return;
+  async function deliver(sessionId, entry) {
+    try {
+      if (disposed || generations.get(sessionId) !== entry.token) return;
+      if (isArchived(ctx, sessionId)) return;
 
-    const live = ctx.agents?.get?.(sessionId);
-    if (!live || !isMainSession(live)) return;
-    if (live.status === 'running') return;
-    if (inboxBusy(live)) return;
-    if (hasNewActivitySince(sessionEventsOf(live), entry.errorAt)) return;
+      const live = ctx?.agents?.get?.(sessionId);
+      if (live) {
+        sendIfReady(live, sessionId, entry);
+        return;
+      }
 
-    if (typeof live.followup !== 'function') {
+      const resolved = await resumeAgentForDelivery(ctx, sessionId);
+      if (disposed || generations.get(sessionId) !== entry.token) return;
+
+      if (!resolved.agent) {
+        if (resolved.error && resolved.error.code !== 'session/not-found') {
+          const message = resolved.error.message || String(resolved.error);
+          console.warn(`[${name}] could not resume session ${sessionId}: ${message}`);
+        }
+        return;
+      }
+
+      sendIfReady(resolved.agent, sessionId, entry);
+    } finally {
+      if (generations.get(sessionId) === entry.token) generations.delete(sessionId);
+    }
+  }
+
+  function sendIfReady(agent, sessionId, entry) {
+    if (!isMainSession(agent)) return;
+    if (agent.status === 'running') return;
+    if (inboxBusy(agent)) return;
+    if (hasNewActivitySince(sessionEventsOf(agent), entry.errorAt)) return;
+
+    if (typeof agent.followup !== 'function') {
       console.warn(`[${name}] cannot continue session ${sessionId}: agent has no followup method`);
       return;
     }
 
     try {
-      live.followup(makeContinueMessage());
+      agent.followup(makeContinueMessage());
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`[${name}] failed to continue session ${sessionId}: ${message}`);
@@ -245,11 +299,15 @@ export function installRateLimitContinue(ctx, options = {}) {
 
     const errorAt = now();
     const token = Symbol(sessionId);
+    generations.set(sessionId, token);
     const timer = setTimer(() => {
       const entry = pending.get(sessionId);
       if (!entry || entry.token !== token) return;
       pending.delete(sessionId);
-      deliver(sessionId, entry);
+      void deliver(sessionId, entry).catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[${name}] failed to continue session ${sessionId}: ${message}`);
+      });
     }, delayMs);
 
     if (timer && typeof timer.unref === 'function') timer.unref();
@@ -273,11 +331,6 @@ export function installRateLimitContinue(ctx, options = {}) {
     schedule(sessionId);
   });
 
-  const offDisposed = listen(ctx, 'agent/disposed', (payload) => {
-    const sessionId = sessionIdOf(payload?.agent);
-    if (sessionId) cancel(sessionId);
-  });
-
   return {
     pendingCount() {
       return pending.size;
@@ -293,7 +346,8 @@ export function installRateLimitContinue(ctx, options = {}) {
         }
       }
       pending.clear();
-      for (const off of [offError, offDisposed]) {
+      generations.clear();
+      for (const off of [offError]) {
         try {
           off?.();
         } catch {

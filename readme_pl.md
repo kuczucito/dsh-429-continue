@@ -84,7 +84,8 @@ plugin_manager remove_bundle dsh-429-continue
 - Nasłuchuje zdarzenia `agent/error` i rozpoznaje HTTP 429, kody limitu żądań oraz typowe komunikaty o przekroczeniu limitu, również zagnieżdżone w przyczynach błędu.
 - Utrzymuje jeden oczekujący timer na sesję. Kolejne błędy 429 ponownie rozpoczynają 60-sekundowe oczekiwanie od najnowszego błędu, więc wysyłany jest tylko jeden `continue`.
 - Późniejszy błąd inny niż 429 anuluje oczekujący timer.
-- W momencie wysyłki plugin pomija prompt, jeśli agent zniknął, jest sesją podagenta lub sesją poboczną, jest w trakcie działania, ma już oczekującą pracę w skrzynce odbiorczej albo od błędu pojawiła się nowa aktywność użytkownika lub asystenta.
+- Jeśli sesja nie jest już aktywna, plugin wznawia ją przez kontroler sesji DSH przed wysłaniem, więc przełączenie na inną sesję nie gubi oczekującego promptu.
+- Plugin pomija prompt, jeśli sesja jest zarchiwizowana, jest sesją podagenta lub sesją poboczną, jest w trakcie działania, ma już oczekującą pracę w skrzynce odbiorczej albo od błędu pojawiła się nowa aktywność użytkownika lub asystenta.
 - Wygenerowana wiadomość ma źródło oznaczone jako `dsh-429-continue`, więc można ją odróżnić od promptu użytkownika.
 - Jeśli automatyczne `continue` samo otrzyma 429, rozpoczyna się kolejne 60-sekundowe oczekiwanie. Nie ma stałego limitu prób.
 - Oczekujące timery działają w procesie hosta DSH; restart hosta je usuwa.
@@ -109,7 +110,7 @@ Możesz też uruchomić plik testowy bezpośrednio, bez podprocesu runnera test�
 node .\test\continue.test.mjs
 ```
 
-Testy obejmują rozpoznawanie 429, 60-sekundowe opóźnienie, łączenie timerów, pomijanie nieaktualnych timerów, filtrowanie podagentów i zwalnianie zasobów.
+Testy obejmują rozpoznawanie 429, 60-sekundowe opóźnienie, łączenie timerów, pomijanie nieaktualnych timerów, wznawianie nieaktywnych sesji, filtrowanie zarchiwizowanych sesji i podagentów oraz zwalnianie zasobów.
 
 ## Licencja
 
