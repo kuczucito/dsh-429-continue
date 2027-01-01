@@ -88,7 +88,10 @@ plugin_manager remove_bundle dsh-429-continue
 - Plugin pomija prompt, jeśli sesja jest zarchiwizowana, jest sesją podagenta lub sesją poboczną, jest w trakcie działania, ma już oczekującą pracę w skrzynce odbiorczej albo od błędu pojawiła się nowa aktywność użytkownika lub asystenta.
 - Wygenerowana wiadomość ma źródło oznaczone jako `dsh-429-continue`, więc można ją odróżnić od promptu użytkownika.
 - Jeśli automatyczne `continue` samo otrzyma 429, rozpoczyna się kolejne 60-sekundowe oczekiwanie. Nie ma stałego limitu prób.
-- Oczekujące timery działają w procesie hosta DSH; restart hosta je usuwa.
+- Nasłuch jest globalny, więc nowe i istniejące sesje są śledzone niezależnie.
+- Oczekujące odzyskania są zapisywane w `$DSH_HOME/dsh-429-continue/pending.json`, więc przetrwają ponowne uruchomienie DSH lub restart komputera.
+- Po ponownym uruchomieniu oczekujące wpisy są przywracane; wpisy, których termin już minął, są dostarczane wkrótce po załadowaniu pluginu.
+- Wpis oczekujący jest usuwany, gdy jego timer zadziała, zostanie zastąpiony przez nowszy błąd 429 lub anulowany przez nowszy błąd inny niż 429.
 
 ## Pliki
 
@@ -110,7 +113,7 @@ Możesz też uruchomić plik testowy bezpośrednio, bez podprocesu runnera test�
 node .\test\continue.test.mjs
 ```
 
-Testy obejmują rozpoznawanie 429, 60-sekundowe opóźnienie, łączenie timerów, pomijanie nieaktualnych timerów, wznawianie nieaktywnych sesji, filtrowanie zarchiwizowanych sesji i podagentów oraz zwalnianie zasobów.
+Testy obejmują rozpoznawanie 429, 60-sekundowe opóźnienie, łączenie timerów, pomijanie nieaktualnych timerów, wznawianie nieaktywnych sesji, filtrowanie zarchiwizowanych sesji i podagentów, śledzenie wielu sesji, trwałość między ponownymi uruchomieniami/restartem komputera oraz zwalnianie zasobów.
 
 ## Licencja
 

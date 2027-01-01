@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 
 import {
@@ -50,12 +53,19 @@ function createClock() {
   };
 }
 
-function createFixture({ status = 'idle', origin, inboxCount = 0 } = {}) {
+function createFixture({
+  status = 'idle',
+  origin,
+  inboxCount = 0,
+  stateFile,
+  restoreDelayMs = 0,
+} = {}) {
   const clock = createClock();
   const sent = [];
   const events = [];
   const listeners = new Map();
   const services = new Map();
+  const store = { value: null };
   const agent = {
     id: 'session-1',
     status,
@@ -85,12 +95,29 @@ function createFixture({ status = 'idle', origin, inboxCount = 0 } = {}) {
     },
     cleanups: [],
   };
-  const runtime = installRateLimitContinue(ctx, {
+  const persistence = stateFile
+    ? { stateFile }
+    : {
+        readState: () => store.value,
+        writeState: (value) => {
+          store.value = JSON.parse(JSON.stringify(value));
+        },
+      };
+  const install = () => installRateLimitContinue(ctx, {
     delayMs: DELAY_MS,
     now: clock.now,
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
+    restoreDelayMs,
+    ...persistence,
   });
+  let runtime = install();
+
+  function restart() {
+    runtime.dispose();
+    runtime = install();
+    return runtime;
+  }
 
   return {
     agent,
@@ -99,9 +126,13 @@ function createFixture({ status = 'idle', origin, inboxCount = 0 } = {}) {
     ctx,
     events,
     listeners,
-    runtime,
+    get runtime() {
+      return runtime;
+    },
+    restart,
     services,
     sent,
+    store,
     emit(event, payload) {
       listeners.get(event)?.(payload);
     },
@@ -310,6 +341,36 @@ test('does not schedule for subagent or side sessions', () => {
   }
 });
 
+test('tracks new and existing sessions independently', () => {
+  const fixture = createFixture();
+  const secondSent = [];
+  const second = {
+    ...fixture.agent,
+    id: 'session-2',
+    followup(message) {
+      secondSent.push(message);
+    },
+  };
+  fixture.agents.set(second.id, second);
+
+  emit429(fixture);
+  fixture.emit('agent/error', {
+    agent: second,
+    turn: 1,
+    step: 1,
+    error: { status: 429, message: '429 rate limit exceeded' },
+  });
+  assert.equal(fixture.runtime.pendingCount(), 2);
+  assert.deepEqual(Object.keys(fixture.store.value.pending).sort(), ['session-1', 'session-2']);
+
+  fixture.clock.tick(60_000);
+  assert.equal(fixture.sent.length, 1);
+  assert.equal(secondSent.length, 1);
+  assert.equal(secondSent[0].content[0].text, 'continue');
+  assert.deepEqual(fixture.store.value.pending, {});
+  fixture.runtime.dispose();
+});
+
 test('agent disposal keeps the pending timer and resumes the session at delivery', async () => {
   const disposedAgent = createFixture();
   const resumedSent = [];
@@ -429,6 +490,105 @@ test('a newer 429 invalidates an in-flight resume for the older timer', async ()
   assert.equal(resumeCalls, 2);
   assert.equal(resumedSent.length, 1);
   fixture.runtime.dispose();
+});
+
+test('persists a pending 429 and restores it after a simulated relaunch', () => {
+  const fixture = createFixture();
+  emit429(fixture);
+
+  assert.equal(fixture.store.value.pending['session-1'].dueAt, 60_000);
+  fixture.restart();
+  assert.equal(fixture.runtime.pendingCount(), 1);
+
+  fixture.clock.tick(59_999);
+  assert.equal(fixture.sent.length, 0);
+  fixture.clock.tick(1);
+  assert.equal(fixture.sent.length, 1);
+  assert.deepEqual(fixture.store.value.pending, {});
+  fixture.runtime.dispose();
+});
+
+test('restores an overdue pending 429 after a simulated reboot', async () => {
+  const fixture = createFixture();
+  emit429(fixture);
+  fixture.runtime.dispose();
+  fixture.clock.tick(120_000);
+
+  fixture.restart();
+  assert.equal(fixture.runtime.pendingCount(), 1);
+  fixture.clock.tick(0);
+  await flush();
+  assert.equal(fixture.sent.length, 1);
+  assert.equal(fixture.sent[0].content[0].text, 'continue');
+  fixture.runtime.dispose();
+});
+
+test('a restored timer resumes a cold session after relaunch', async () => {
+  const fixture = createFixture();
+  const resumedSent = [];
+  const resumed = {
+    ...fixture.agent,
+    followup(message) {
+      resumedSent.push(message);
+    },
+  };
+  fixture.services.set('sessionController', {
+    async resolveAgent() {
+      return { agent: resumed };
+    },
+  });
+
+  emit429(fixture);
+  fixture.restart();
+  fixture.agents.delete(fixture.agent.id);
+  fixture.clock.tick(60_000);
+  await flush();
+  assert.equal(resumedSent.length, 1);
+  assert.equal(resumedSent[0].content[0].text, 'continue');
+  fixture.runtime.dispose();
+});
+
+test('a non-429 error removes the durable pending entry', () => {
+  const fixture = createFixture();
+  emit429(fixture);
+  fixture.emit('agent/error', {
+    agent: fixture.agent,
+    turn: 2,
+    step: 1,
+    error: { status: 500, message: 'internal server error' },
+  });
+
+  assert.deepEqual(fixture.store.value.pending, {});
+  fixture.restart();
+  assert.equal(fixture.runtime.pendingCount(), 0);
+  fixture.clock.tick(60_000);
+  assert.equal(fixture.sent.length, 0);
+  fixture.runtime.dispose();
+});
+
+test('the real state file survives fresh runtime instances', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-429-continue-'));
+  const stateFile = path.join(dir, 'pending.json');
+
+  try {
+    const first = createFixture({ stateFile });
+    emit429(first);
+    first.runtime.dispose();
+
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.equal(saved.version, 1);
+    assert.equal(saved.pending['session-1'].dueAt, 60_000);
+
+    const second = createFixture({ stateFile });
+    assert.equal(second.runtime.pendingCount(), 1);
+    second.clock.tick(60_000);
+    assert.equal(second.sent.length, 1);
+    const after = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    assert.deepEqual(after.pending, {});
+    second.runtime.dispose();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('apply registers the runtime and tears it down through ctx.effect', () => {

@@ -88,7 +88,10 @@ plugin_manager remove_bundle dsh-429-continue
 - It skips the prompt if the session is archived, is a subagent/side session, is running, already has queued inbox work, or has received new user/assistant activity since the error.
 - The generated message is tagged with source kind `dsh-429-continue`, so it is distinguishable from a human prompt.
 - If the automatic `continue` itself hits 429, another 60-second wait starts. There is no fixed attempt limit.
-- Pending timers live in the DSH host process; a host restart clears them.
+- The listener is global, so new and existing sessions are tracked independently.
+- Pending recoveries are saved to `$DSH_HOME/dsh-429-continue/pending.json`, so they survive a DSH relaunch or PC reboot.
+- After a restart, pending entries are restored; entries already due are delivered shortly after the plugin loads.
+- A pending record is removed when its timer fires, is superseded by a newer 429, or is canceled by a newer non-429 error.
 
 ## Files
 
@@ -110,7 +113,7 @@ Or run the test file directly without the test-runner subprocess:
 node .\test\continue.test.mjs
 ```
 
-The tests cover 429 detection, the 60-second delay, timer coalescing, stale-timer suppression, cold-session resume, archived-session filtering, subagent filtering, and disposal.
+The tests cover 429 detection, the 60-second delay, timer coalescing, stale-timer suppression, cold-session resume, archived-session filtering, subagent filtering, multi-session tracking, persistence across relaunch/reboot, and disposal.
 
 ## License
 

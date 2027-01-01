@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 export const name = 'dsh-429-continue';
 export const inject = ['agents'];
@@ -7,6 +10,8 @@ export const DELAY_MS = 60_000;
 export const CONTINUE_TEXT = 'continue';
 export const MESSAGE_SOURCE_KIND = 'dsh-429-continue';
 
+const STATE_VERSION = 1;
+const RESTORE_MIN_DELAY_MS = 1_000;
 const RATE_LIMIT_TEXT = /\b429\b|rate[\s_-]*limit|too[\s_-]+many[\s_-]+requests|resource[\s_-]+exhausted/i;
 const RATE_LIMIT_CODE = /^(?:429|http[_-]?429|rate[_-]?limit(?:[_-]?exceeded)?|too[_-]?many[_-]?requests|resource[_-]?exhausted)$/i;
 
@@ -20,6 +25,58 @@ function safeGet(value, key) {
 
 function is429(value) {
   return value === 429 || value === '429';
+}
+
+function defaultStateFile() {
+  const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+  return path.join(home, 'dsh-429-continue', 'pending.json');
+}
+
+function normalizePersisted(raw) {
+  const source = raw && typeof raw === 'object' && raw.pending && typeof raw.pending === 'object'
+    ? raw.pending
+    : raw;
+  const out = {};
+  if (!source || typeof source !== 'object') return out;
+
+  for (const [sessionId, entry] of Object.entries(source)) {
+    if (!sessionId || !entry || typeof entry !== 'object') continue;
+    const errorAt = Number(entry.errorAt);
+    const dueAt = Number(entry.dueAt);
+    if (!Number.isFinite(errorAt) || !Number.isFinite(dueAt) || dueAt < errorAt) continue;
+    out[sessionId] = { errorAt, dueAt };
+  }
+  return out;
+}
+
+function readStateFile(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      console.warn(`[${name}] could not read pending state from ${file}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return {};
+  }
+}
+
+function writeStateFile(file, state) {
+  const data = JSON.stringify(state);
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(tmp, data, 'utf8');
+    try {
+      fs.renameSync(tmp, file);
+    } catch {
+      // Windows can refuse replacing an existing file; the direct write is still durable.
+      fs.writeFileSync(file, data, 'utf8');
+      try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    }
+  } catch (error) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    console.warn(`[${name}] could not save pending state to ${file}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /**
@@ -220,7 +277,8 @@ function listen(ctx, event, handler) {
 
 /**
  * Install the 429 recovery listener. Options exist for deterministic tests:
- * `delayMs`, `now`, `setTimeout`, and `clearTimeout`.
+ * `delayMs`, `now`, `setTimeout`, `clearTimeout`, `stateFile`, `readState`,
+ * `writeState`, and `restoreDelayMs`.
  */
 export function installRateLimitContinue(ctx, options = {}) {
   const delayMs = Number.isFinite(options.delayMs) && options.delayMs >= 0
@@ -229,13 +287,40 @@ export function installRateLimitContinue(ctx, options = {}) {
   const now = typeof options.now === 'function' ? options.now : Date.now;
   const setTimer = typeof options.setTimeout === 'function' ? options.setTimeout : setTimeout;
   const clearTimer = typeof options.clearTimeout === 'function' ? options.clearTimeout : clearTimeout;
+  const stateFile = typeof options.stateFile === 'string' && options.stateFile
+    ? options.stateFile
+    : defaultStateFile();
+  const readState = typeof options.readState === 'function'
+    ? options.readState
+    : () => readStateFile(stateFile);
+  const writeState = typeof options.writeState === 'function'
+    ? options.writeState
+    : (state) => writeStateFile(stateFile, state);
+  const restoreDelayMs = Number.isFinite(options.restoreDelayMs) && options.restoreDelayMs >= 0
+    ? options.restoreDelayMs
+    : RESTORE_MIN_DELAY_MS;
 
   const pending = new Map();
   const generations = new Map();
+  let restored = {};
+  try {
+    restored = normalizePersisted(readState());
+  } catch (error) {
+    console.warn(`[${name}] could not load pending state: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const durable = new Map(Object.entries(restored));
   let disposed = false;
 
-  function cancel(sessionId) {
-    generations.delete(sessionId);
+  function persist() {
+    const entries = Object.fromEntries(durable.entries());
+    try {
+      writeState({ version: STATE_VERSION, pending: entries });
+    } catch (error) {
+      console.warn(`[${name}] could not save pending state: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  function clearTimerOnly(sessionId) {
     const entry = pending.get(sessionId);
     if (!entry) return;
     pending.delete(sessionId);
@@ -244,6 +329,12 @@ export function installRateLimitContinue(ctx, options = {}) {
     } catch {
       // A timer may already have fired or been cleared by its host.
     }
+  }
+
+  function cancel(sessionId) {
+    generations.delete(sessionId);
+    clearTimerOnly(sessionId);
+    if (durable.delete(sessionId)) persist();
   }
 
   async function deliver(sessionId, entry) {
@@ -293,25 +384,40 @@ export function installRateLimitContinue(ctx, options = {}) {
     }
   }
 
-  function schedule(sessionId) {
-    if (disposed) return;
-    cancel(sessionId);
-
-    const errorAt = now();
+  function armTimer(sessionId, errorAt, dueAt, persistEntry) {
+    clearTimerOnly(sessionId);
     const token = Symbol(sessionId);
     generations.set(sessionId, token);
+    const delay = Math.max(0, dueAt - now());
     const timer = setTimer(() => {
       const entry = pending.get(sessionId);
       if (!entry || entry.token !== token) return;
       pending.delete(sessionId);
+      if (durable.delete(sessionId)) persist();
       void deliver(sessionId, entry).catch((error) => {
         const message = error instanceof Error ? error.message : String(error);
         console.warn(`[${name}] failed to continue session ${sessionId}: ${message}`);
       });
-    }, delayMs);
+    }, delay);
 
     if (timer && typeof timer.unref === 'function') timer.unref();
-    pending.set(sessionId, { timer, token, errorAt });
+    pending.set(sessionId, { timer, token, errorAt, dueAt });
+    if (persistEntry) {
+      durable.set(sessionId, { errorAt, dueAt });
+      persist();
+    }
+  }
+
+  function schedule(sessionId) {
+    if (disposed) return;
+    const errorAt = now();
+    const dueAt = errorAt + delayMs;
+    armTimer(sessionId, errorAt, dueAt, true);
+  }
+
+  for (const [sessionId, entry] of durable) {
+    const effectiveDueAt = entry.dueAt <= now() ? now() + restoreDelayMs : entry.dueAt;
+    armTimer(sessionId, entry.errorAt, effectiveDueAt, false);
   }
 
   const offError = listen(ctx, 'agent/error', (payload) => {
@@ -347,6 +453,7 @@ export function installRateLimitContinue(ctx, options = {}) {
       }
       pending.clear();
       generations.clear();
+      // Keep `durable` and the state file intact so the next host process can restore them.
       for (const off of [offError]) {
         try {
           off?.();

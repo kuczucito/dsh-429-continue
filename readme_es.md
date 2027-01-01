@@ -88,7 +88,10 @@ plugin_manager remove_bundle dsh-429-continue
 - Omite el prompt si la sesión está archivada, es una sesión de subagente o lateral, está en ejecución, ya tiene trabajo pendiente en la bandeja de entrada o ha habido actividad nueva del usuario o del asistente desde el error.
 - El mensaje generado lleva la fuente `dsh-429-continue`, por lo que se distingue de un prompt humano.
 - Si el `continue` automático recibe a su vez un 429, comienza otra espera de 60 segundos. No hay un límite fijo de intentos.
-- Los temporizadores pendientes viven en el proceso host de DSH; reiniciar el host los borra.
+- El listener es global, por lo que las sesiones nuevas y existentes se siguen de forma independiente.
+- Las recuperaciones pendientes se guardan en `$DSH_HOME/dsh-429-continue/pending.json`, por lo que sobreviven a un reinicio de DSH o del equipo.
+- Tras un reinicio, las entradas pendientes se restauran; las que ya vencieron se entregan poco después de cargar el plugin.
+- La entrada pendiente se elimina cuando su temporizador se dispara, la reemplaza un 429 más reciente o la cancela un error posterior distinto de 429.
 
 ## Archivos
 
@@ -110,7 +113,7 @@ O ejecuta el archivo de pruebas directamente, sin el subproceso del runner:
 node .\test\continue.test.mjs
 ```
 
-Las pruebas cubren la detección de 429, el retraso de 60 segundos, la combinación de temporizadores, la supresión de temporizadores obsoletos, la reanudación de sesiones inactivas, el filtrado de sesiones archivadas y subagentes, y la liberación de recursos.
+Las pruebas cubren la detección de 429, el retraso de 60 segundos, la combinación de temporizadores, la supresión de temporizadores obsoletos, la reanudación de sesiones inactivas, el filtrado de sesiones archivadas y subagentes, el seguimiento de varias sesiones, la persistencia entre reinicios de DSH y del equipo, y la liberación de recursos.
 
 ## Licencia
 
