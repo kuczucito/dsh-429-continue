@@ -136,6 +136,9 @@ function createFixture({
     emit(event, payload) {
       listeners.get(event)?.(payload);
     },
+    requestFinish(payload, next = async () => undefined) {
+      return listeners.get('agent/request-finish')?.(payload, next);
+    },
   };
 }
 
@@ -489,6 +492,145 @@ test('a newer 429 invalidates an in-flight resume for the older timer', async ()
   await flush();
   assert.equal(resumeCalls, 2);
   assert.equal(resumedSent.length, 1);
+  fixture.runtime.dispose();
+});
+
+test('intercepts a 429 before a visible turn error and retries after 60 seconds', async () => {
+  const fixture = createFixture();
+  const controller = new AbortController();
+  let nextCalled = false;
+
+  const action = await fixture.requestFinish({
+    agent: fixture.agent,
+    turn: 1,
+    step: 1,
+    reason: {
+      kind: 'error',
+      failure: { status: 429, code: 'RATE_LIMIT', message: '429 rate limit exceeded' },
+    },
+    signal: controller.signal,
+  }, async () => {
+    nextCalled = true;
+    return { kind: 'retry' };
+  });
+
+  assert.equal(nextCalled, false);
+  assert.equal(action.kind, 'retry');
+  assert.equal(fixture.runtime.pendingCount(), 1);
+  assert.equal(fixture.store.value.pending['session-1'].dueAt, 65_000);
+
+  let resolved = false;
+  const wait = action.beforeResend().then(() => { resolved = true; });
+  fixture.clock.tick(59_999);
+  await flush();
+  assert.equal(resolved, false);
+  assert.equal(fixture.runtime.pendingCount(), 1);
+
+  fixture.clock.tick(1);
+  await wait;
+  assert.equal(resolved, true);
+  assert.equal(fixture.runtime.pendingCount(), 0);
+  assert.equal(fixture.sent.length, 0);
+  fixture.runtime.dispose();
+});
+
+test('non-429 request failures continue to downstream handlers', async () => {
+  const fixture = createFixture();
+  const downstream = { kind: 'retry' };
+  let nextCalled = false;
+  const action = await fixture.requestFinish({
+    agent: fixture.agent,
+    turn: 1,
+    step: 1,
+    reason: {
+      kind: 'error',
+      failure: { status: 500, code: 'INTERNAL', message: 'internal server error' },
+    },
+    signal: new AbortController().signal,
+  }, async () => {
+    nextCalled = true;
+    return downstream;
+  });
+
+  assert.equal(nextCalled, true);
+  assert.equal(action, downstream);
+  fixture.runtime.dispose();
+});
+
+test('cancelling the turn during the retry wait removes the durable fallback', async () => {
+  const fixture = createFixture();
+  const controller = new AbortController();
+  const action = await fixture.requestFinish({
+    agent: fixture.agent,
+    turn: 1,
+    step: 1,
+    reason: {
+      kind: 'error',
+      failure: { status: 429, code: 'RATE_LIMIT', message: '429 rate limit exceeded' },
+    },
+    signal: controller.signal,
+  });
+
+  let resolved = false;
+  const wait = action.beforeResend().then(() => { resolved = true; });
+  fixture.clock.tick(1_000);
+  controller.abort();
+  await wait;
+  assert.equal(resolved, true);
+  assert.equal(fixture.runtime.pendingCount(), 0);
+  assert.deepEqual(fixture.store.value.pending, {});
+  assert.equal(fixture.sent.length, 0);
+  fixture.runtime.dispose();
+});
+
+test('aborting before beforeResend runs cancels the durable fallback', async () => {
+  const fixture = createFixture();
+  const controller = new AbortController();
+  const action = await fixture.requestFinish({
+    agent: fixture.agent,
+    turn: 1,
+    step: 1,
+    reason: {
+      kind: 'error',
+      failure: { status: 429, code: 'RATE_LIMIT', message: '429 rate limit exceeded' },
+    },
+    signal: controller.signal,
+  });
+
+  assert.equal(action.kind, 'retry');
+  assert.equal(fixture.runtime.pendingCount(), 1);
+  controller.abort();
+  await flush();
+  assert.equal(fixture.runtime.pendingCount(), 0);
+  assert.deepEqual(fixture.store.value.pending, {});
+  assert.equal(fixture.sent.length, 0);
+  fixture.runtime.dispose();
+});
+
+test('a host restart during the retry wait restores the durable fallback', async () => {
+  const fixture = createFixture();
+  const action = await fixture.requestFinish({
+    agent: fixture.agent,
+    turn: 1,
+    step: 1,
+    reason: {
+      kind: 'error',
+      failure: { status: 429, code: 'RATE_LIMIT', message: '429 rate limit exceeded' },
+    },
+    signal: new AbortController().signal,
+  });
+  assert.equal(action.kind, 'retry');
+  assert.equal(fixture.store.value.pending['session-1'].dueAt, 65_000);
+
+  // Simulate the host dying before the in-loop retry wait finishes.
+  fixture.runtime.dispose();
+  fixture.clock.tick(70_000);
+  fixture.restart();
+  assert.equal(fixture.runtime.pendingCount(), 1);
+  fixture.clock.tick(0);
+  await flush();
+  assert.equal(fixture.sent.length, 1);
+  assert.equal(fixture.sent[0].content[0].text, 'continue');
   fixture.runtime.dispose();
 });
 

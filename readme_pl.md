@@ -81,17 +81,18 @@ plugin_manager remove_bundle dsh-429-continue
 
 ## Działanie
 
-- Nasłuchuje zdarzenia `agent/error` i rozpoznaje HTTP 429, kody limitu żądań oraz typowe komunikaty o przekroczeniu limitu, również zagnieżdżone w przyczynach błędu.
-- Utrzymuje jeden oczekujący timer na sesję. Kolejne błędy 429 ponownie rozpoczynają 60-sekundowe oczekiwanie od najnowszego błędu, więc wysyłany jest tylko jeden `continue`.
-- Późniejszy błąd inny niż 429 anuluje oczekujący timer.
-- Jeśli sesja nie jest już aktywna, plugin wznawia ją przez kontroler sesji DSH przed wysłaniem, więc przełączenie na inną sesję nie gubi oczekującego promptu.
-- Plugin pomija prompt, jeśli sesja jest zarchiwizowana, jest sesją podagenta lub sesją poboczną, jest w trakcie działania, ma już oczekującą pracę w skrzynce odbiorczej albo od błędu pojawiła się nowa aktywność użytkownika lub asystenta.
-- Wygenerowana wiadomość ma źródło oznaczone jako `dsh-429-continue`, więc można ją odróżnić od promptu użytkownika.
-- Jeśli automatyczne `continue` samo otrzyma 429, rozpoczyna się kolejne 60-sekundowe oczekiwanie. Nie ma stałego limitu prób.
+- Przechwytuje błędy HTTP 429 / limitu żądań w `agent/request-finish`, zanim DSH zakończy turę jako błąd.
+- Czeka 60 sekund, a następnie ponawia to samo żądanie modelu w miejscu. Błąd 429 nie staje się widocznym błędem tury.
+- Podczas oczekiwania utrzymuje trwały mechanizm awaryjny. Jeśli DSH zostanie ponownie uruchomiony lub komputer zrestartowany w trakcie oczekiwania, mechanizm zostanie przywrócony, sesja wznowiona, a `continue` wysłane.
+- Jeśli błąd 429 nadal trafi do `agent/error`, plugin planuje ten sam 60-sekundowy mechanizm awaryjny z `continue`.
+- Kolejne błędy 429 ponownie rozpoczynają oczekiwanie od najnowszego błędu; nowszy błąd inny niż 429 anuluje oczekujący mechanizm awaryjny.
+- Mechanizm awaryjny `agent/error` pomija sesje zarchiwizowane, podagentów, sesje poboczne, sesje działające lub zajęte oraz sesje z nową aktywnością użytkownika lub asystenta od czasu błędu.
+- Wygenerowana wiadomość awaryjna ma źródło oznaczone jako `dsh-429-continue`, więc można ją odróżnić od promptu użytkownika.
+- Nie ma stałego limitu prób.
 - Nasłuch jest globalny, więc nowe i istniejące sesje są śledzone niezależnie.
 - Oczekujące odzyskania są zapisywane w `$DSH_HOME/dsh-429-continue/pending.json`, więc przetrwają ponowne uruchomienie DSH lub restart komputera.
 - Po ponownym uruchomieniu oczekujące wpisy są przywracane; wpisy, których termin już minął, są dostarczane wkrótce po załadowaniu pluginu.
-- Wpis oczekujący jest usuwany, gdy jego timer zadziała, zostanie zastąpiony przez nowszy błąd 429 lub anulowany przez nowszy błąd inny niż 429.
+- Wpis oczekujący jest usuwany, gdy jego timer zadziała, ponowienie w pętli przejmie kontrolę, zostanie zastąpiony przez nowszy błąd 429 lub anulowany przez nowszy błąd inny niż 429.
 
 ## Pliki
 
@@ -113,7 +114,7 @@ Możesz też uruchomić plik testowy bezpośrednio, bez podprocesu runnera test�
 node .\test\continue.test.mjs
 ```
 
-Testy obejmują rozpoznawanie 429, 60-sekundowe opóźnienie, łączenie timerów, pomijanie nieaktualnych timerów, wznawianie nieaktywnych sesji, filtrowanie zarchiwizowanych sesji i podagentów, śledzenie wielu sesji, trwałość między ponownymi uruchomieniami/restartem komputera oraz zwalnianie zasobów.
+Testy obejmują rozpoznawanie 429, ukryte ponowienie w pętli przed widocznym błędem tury, 60-sekundowe opóźnienie, anulowanie, łączenie timerów, pomijanie nieaktualnych timerów, wznawianie nieaktywnych sesji, filtrowanie zarchiwizowanych sesji i podagentów, śledzenie wielu sesji, trwałość między ponownymi uruchomieniami/restartem komputera oraz zwalnianie zasobów.
 
 ## Licencja
 

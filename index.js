@@ -12,6 +12,7 @@ export const MESSAGE_SOURCE_KIND = 'dsh-429-continue';
 
 const STATE_VERSION = 1;
 const RESTORE_MIN_DELAY_MS = 1_000;
+const FALLBACK_GRACE_MS = 5_000;
 const RATE_LIMIT_TEXT = /\b429\b|rate[\s_-]*limit|too[\s_-]+many[\s_-]+requests|resource[\s_-]+exhausted/i;
 const RATE_LIMIT_CODE = /^(?:429|http[_-]?429|rate[_-]?limit(?:[_-]?exceeded)?|too[_-]?many[_-]?requests|resource[_-]?exhausted)$/i;
 
@@ -262,10 +263,10 @@ export function makeContinueMessage() {
   };
 }
 
-function listen(ctx, event, handler) {
+function listen(ctx, event, handler, extraOptions = {}) {
   if (typeof ctx?.on !== 'function') return null;
   try {
-    return ctx.on(event, handler, { global: true });
+    return ctx.on(event, handler, { global: true, ...extraOptions });
   } catch {
     try {
       return ctx.on(event, handler);
@@ -415,6 +416,30 @@ export function installRateLimitContinue(ctx, options = {}) {
     armTimer(sessionId, errorAt, dueAt, true);
   }
 
+  function waitForRetry(ms, signal) {
+    if (signal?.aborted) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimer(() => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener?.('abort', onAbort);
+        resolve(true);
+      }, ms);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+
+      function onAbort() {
+        if (settled) return;
+        settled = true;
+        try { clearTimer(timer); } catch { /* best effort */ }
+        signal?.removeEventListener?.('abort', onAbort);
+        resolve(false);
+      }
+
+      signal?.addEventListener?.('abort', onAbort, { once: true });
+    });
+  }
+
   for (const [sessionId, entry] of durable) {
     const effectiveDueAt = entry.dueAt <= now() ? now() + restoreDelayMs : entry.dueAt;
     armTimer(sessionId, entry.errorAt, effectiveDueAt, false);
@@ -437,6 +462,37 @@ export function installRateLimitContinue(ctx, options = {}) {
     schedule(sessionId);
   });
 
+  const offRequestFinish = listen(ctx, 'agent/request-finish', async (payload, next) => {
+    if (disposed) return next();
+    const reason = payload?.reason;
+    if (reason?.kind !== 'error') return next();
+    if (!isRateLimitError(reason.failure ?? reason)) return next();
+    if (payload?.signal?.aborted) return next();
+
+    const sessionId = sessionIdOf(payload?.agent);
+    if (sessionId) {
+      const errorAt = now();
+      // The retry normally starts at delayMs and removes this fallback first.
+      // If the host dies during the wait, the durable fallback takes over.
+      armTimer(sessionId, errorAt, errorAt + delayMs + FALLBACK_GRACE_MS, true);
+    }
+
+    let abortListener;
+    if (sessionId && typeof payload?.signal?.addEventListener === 'function') {
+      abortListener = () => cancel(sessionId);
+      payload.signal.addEventListener('abort', abortListener, { once: true });
+    }
+
+    return {
+      kind: 'retry',
+      beforeResend: async () => {
+        const completed = await waitForRetry(delayMs, payload?.signal);
+        if (abortListener) payload.signal.removeEventListener('abort', abortListener);
+        if (sessionId && (completed || payload?.signal?.aborted)) cancel(sessionId);
+      },
+    };
+  }, { prepend: true });
+
   return {
     pendingCount() {
       return pending.size;
@@ -454,7 +510,7 @@ export function installRateLimitContinue(ctx, options = {}) {
       pending.clear();
       generations.clear();
       // Keep `durable` and the state file intact so the next host process can restore them.
-      for (const off of [offError]) {
+      for (const off of [offError, offRequestFinish]) {
         try {
           off?.();
         } catch {
